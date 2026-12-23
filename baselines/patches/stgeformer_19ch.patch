@@ -1,0 +1,136 @@
+diff --git a/model/STGEFormer.py b/model/STGEFormer.py
+index 0f1d9a6..ebc8155 100644
+--- a/model/STGEFormer.py
++++ b/model/STGEFormer.py
+@@ -64,7 +64,11 @@ class mixprop(nn.Module):
+         # 这行代码的作用是对邻接矩阵进行归一化处理，使其成为一个概率转移矩阵
+         # 它通过对邻接矩阵的每一行除以对应的节点度来实现这一点
+         # d.view(-1, 1): 将 d 转换为形状为 (n_nodes, 1) 的列向量
+-        a = adj / d.view(-1, 1)  # 归一化邻接矩阵
++        # adj = relu(v1 v2^T - v2 v1^T) is a ReLU of an antisymmetric matrix, so half of its entries are 0.
++        # A node whose row is all zero (isolated) has d == 0 -> 0/0 = NaN, which propagates to the attention
++        # and gives loss=nan / CUDA illegal memory access (8% of 200 random initialisations).
++        # Only the denominator is clamped; nothing else changes.
++        a = adj / d.clamp(min=1e-8).view(-1, 1)  # 归一化邻接矩阵
+ 
+         h = x  # 初始化隐藏状态
+         out = [h]  # 存储每一层的输出
+@@ -162,6 +166,15 @@ class GraphEncoder(nn.Module):
+ 
+         return x, attns
+ 
++def compute_classifier_in_features(configs, patch_len=128, stride=64):
++    """Temporal + spatial flattened dim for the classification head."""
++    embed_target = getattr(configs, "embed_target", 512)
++    patch_num = (embed_target - patch_len) // stride + 1
++    temporal_dim = configs.enc_in * configs.d_model * patch_num
++    spatial_dim = embed_target * configs.enc_in
++    return temporal_dim + spatial_dim
++
++
+ class Model(nn.Module):
+     """
+     Paper link: https://arxiv.org/pdf/2211.14730.pdf
+@@ -186,29 +199,25 @@ class Model(nn.Module):
+         stride: int, stride for patch_embedding
+         """
+         super().__init__()
+-        # 序列长度
+         self.seq_len = configs.seq_len
++        self.embed_target = getattr(configs, "embed_target", 512)
++        self.patch_len = patch_len
++        self.stride = stride
+         padding = stride
+-        # 类别长度
+         cls_len = configs.cls_len
+-        # 图卷积深度
+         gdep = configs.graph_depth
+-        # k近邻
+         knn = configs.knn
+         embed_dim = configs.embed_dim
++        spatial_n_heads = getattr(configs, "spatial_n_heads", max(1, configs.enc_in // 4))
+ 
+-        # patching and embedding
+         self.patch_embedding = PatchEmbedding(
+-            configs.d_model, patch_len, stride, padding, configs.dropout)
++            configs.d_model, patch_len, stride, padding, configs.dropout,
++            patch_dim=patch_len,
++        )
+ 
+         self.enc_embedding = DataEmbedding_inverted(configs.seq_len, configs.d_model, configs.dropout)
+-        # global tokens
+-        # 形状为 (1, cls_len, configs.d_model)
+-        # nn.Parameter 是 PyTorch 中的一个类，用于创建可学习的参数。这意味着在模型训练过程中，这些参数会被优化
+-        # 用于捕获序列的信息
+-        self.cls_token = nn.Parameter(torch.randn(1, cls_len, 128))
+-
+-        self.value_embedding = nn.Linear(501, 512)
++        self.cls_token = nn.Parameter(torch.randn(1, cls_len, configs.d_model))
++        self.value_embedding = nn.Linear(configs.seq_len, self.embed_target)
+         # Encoder
+         self.encoder = GraphEncoder(
+             [
+@@ -233,7 +242,8 @@ class Model(nn.Module):
+                 EncoderLayer(
+                     AttentionLayer(
+                         FullAttention(False, configs.factor, attention_dropout=configs.dropout,
+-                                      output_attention=configs.output_attention), configs.enc_in, 64),
++                                      output_attention=configs.output_attention),
++                        configs.enc_in, spatial_n_heads),
+                     configs.enc_in,
+                     configs.d_ff,
+                     dropout=configs.dropout,
+@@ -243,19 +253,13 @@ class Model(nn.Module):
+             norm_layer=torch.nn.LayerNorm(configs.enc_in)
+         )
+ 
+-        # Prediction Head
+-        # 这玩意就是patch_len * patch_num
+-        self.head_nf = configs.d_model * \
+-            int((configs.seq_len - patch_len) / stride + 2)
+-
++        head_in = compute_classifier_in_features(configs, patch_len=patch_len, stride=stride)
++        n_classes = getattr(configs, "num_classes", 2)
+         self.classifer_head = nn.Sequential(
+-            # nn.Flatten(start_dim=-3),
+-            # nn.Dropout(configs.dropout),
+-            nn.Linear(
+-                180224, 128),
++            nn.Linear(head_in, 128),
+             nn.ELU(),
+             nn.Dropout(0.1),
+-            nn.Linear(128, 2)
++            nn.Linear(128, n_classes)
+         )
+         self.act = F.gelu
+         self.dropout = nn.Dropout(configs.dropout)
+diff --git a/model/embedding.py b/model/embedding.py
+index c3d77d9..441ac3e 100644
+--- a/model/embedding.py
++++ b/model/embedding.py
+@@ -223,22 +223,18 @@ class DataEmbedding_inverted(nn.Module):
+         return self.dropout(x)
+ 
+ class PatchEmbedding(nn.Module):
+-    def __init__(self, d_model, patch_len, stride, padding, dropout):
++    def __init__(self, d_model, patch_len, stride, padding, dropout, patch_dim=None):
+         super(PatchEmbedding, self).__init__()
+         # Patching
+         self.patch_len = patch_len
+         self.stride = stride
++        self.patch_dim = patch_dim or patch_len
+         # ReplicationPad1d用于在一维数据上进行复制填充（replication padding）
+         # 它会沿着指定的维度在数据的两侧添加填充值，填充值是数据边界值的重复
+         # 这个元组 (0, padding) 指定了填充的位置和数量： 0表示在左侧不进行填充， padding表示在右侧填充padding 个值
+         # self.padding_patch_layer = nn.ReplicationPad1d((0, padding))
+ 
+-        # Backbone, Input encoding: projection of feature vectors onto a d-dim vector space
+-        # patch_len是patch的长度，d_model是输出的维度
+-        # !  batch_size * channel * pathch_len  --> batch_size * channel * d_model
+-        self.value_embedding = nn.Linear(501, 512)
+-
+-        # Positional embedding
++        # Positional embedding (patch tokens have dim patch_dim == d_model in practice)
+         self.position_embedding = PositionalEmbedding(d_model)
+ 
+         # Residual dropout

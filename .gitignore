@@ -1,0 +1,23 @@
+# Data and generated artifacts
+data/
+outputs/
+*.edf
+*.npy
+*.ckpt
+*.pt
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local environments
+.env
+.venv/
+venv/
+.DS_Store
+
+# Third-party code fetched by baselines/fetch_third_party.sh
+baselines/third_party/
+DECISIONS_TODO.md

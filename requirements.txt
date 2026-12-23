@@ -1,0 +1,13 @@
+# Tested with Python 3.9 (see README for the exact environments)
+torch==2.6.0
+numpy>=1.26,<2.1
+pandas>=2.2
+scipy>=1.13
+scikit-learn==1.6.1
+PyWavelets>=1.5     # stored Mumtaz scalograms: 1.5.0, PRED+CT: 1.6.0 (README, "PyWavelets version")
+mne==1.7.1          # preprocessing only
+openpyxl            # PRED+CT participant table (.xlsx)
+einops==0.8.2       # EEG-Conformer, STGE-Former
+statsmodels>=0.14   # GEE statistical tests in analysis/stats_grid.py
+matplotlib>=3.8     # Figure scripts in analysis/
+seaborn>=0.13       # Heatmaps in analysis/plot_fig3_grid.py, plot_fig_s1_aug.py
